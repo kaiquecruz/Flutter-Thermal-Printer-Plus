@@ -7,8 +7,11 @@ import 'models/printer_info.dart';
 
 class FlutterThermalPrinterPlus {
   // Bluetooth operations
-  static Future<List<PrinterInfo>> scanBluetoothDevices() {
-    return ThermalPrinterPlatform.scanBluetoothDevices();
+  /// [onDevicesFound] receives the list found so far each time it changes.
+  static Future<List<PrinterInfo>> scanBluetoothDevices({
+    void Function(List<PrinterInfo>)? onDevicesFound,
+  }) {
+    return ThermalPrinterPlatform.scanBluetoothDevices(onDevicesFound: onDevicesFound);
   }
 
   // Stop Bluetooth scanning

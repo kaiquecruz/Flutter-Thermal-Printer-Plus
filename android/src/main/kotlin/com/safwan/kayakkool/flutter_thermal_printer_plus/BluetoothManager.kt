@@ -21,7 +21,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
-class BluetoothManager(private val context: Context) {
+class BluetoothManager(
+    private val context: Context,
+    // Called on the main thread whenever the list of a running scan changes
+    private val onDevicesFound: (List<Map<String, Any>>) -> Unit = {}
+) {
     private var bluetoothAdapter: BluetoothAdapter? = BluetoothAdapter.getDefaultAdapter()
     @Volatile private var socket: BluetoothSocket? = null
     @Volatile private var outputStream: OutputStream? = null
@@ -36,6 +40,7 @@ class BluetoothManager(private val context: Context) {
     private var isCurrentlyScanning = false
     private var scanResult: Result? = null
     private var scanReceiver: BroadcastReceiver? = null
+    private var discoveryStarted = false
     private val foundDevices = LinkedHashMap<String, BluetoothDevice>()
     private val scanTimeout = Runnable { stopScanInternal() }
 
@@ -64,6 +69,10 @@ class BluetoothManager(private val context: Context) {
 
         scanResult = result
         isCurrentlyScanning = true
+        discoveryStarted = false
+
+        // Show the paired devices right away, discovery takes several seconds
+        onDevicesFound(foundDevicesAsMaps())
 
         try {
             registerScanReceiver()
@@ -88,15 +97,19 @@ class BluetoothManager(private val context: Context) {
                         // Printing uses classic Bluetooth (SPP), so LE-only devices can't be used
                         if (device != null && device.type != BluetoothDevice.DEVICE_TYPE_LE) {
                             foundDevices[device.address] = device
+                            onDevicesFound(foundDevicesAsMaps())
                         }
                     }
-                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> stopScanInternal()
+                    BluetoothAdapter.ACTION_DISCOVERY_STARTED -> discoveryStarted = true
+                    // A late "finished" from a previous, cancelled scan must not end this one
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (discoveryStarted) stopScanInternal()
                 }
             }
         }
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothDevice.ACTION_NAME_CHANGED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
         // These are protected broadcasts: only the system can send them
@@ -131,23 +144,28 @@ class BluetoothManager(private val context: Context) {
         }
         scanReceiver = null
 
-        val devices = try {
+        try {
             if (hasScanPermission()) bluetoothAdapter?.cancelDiscovery()
-            foundDevices.values.map { device ->
-                mapOf(
-                    "name" to (device.name ?: "Unknown"),
-                    "address" to device.address,
-                    "type" to 0, // Bluetooth type
-                    "isConnected" to false
-                )
-            }
         } catch (e: SecurityException) {
             android.util.Log.e("BluetoothManager", "Error stopping scan: ${e.message}")
-            emptyList()
         }
 
-        scanResult?.success(devices)
+        scanResult?.success(foundDevicesAsMaps())
         scanResult = null
+    }
+
+    private fun foundDevicesAsMaps(): List<Map<String, Any>> = try {
+        foundDevices.values.map { device ->
+            mapOf(
+                "name" to (device.name ?: "Unknown"),
+                "address" to device.address,
+                "type" to 0, // Bluetooth type
+                "isConnected" to false
+            )
+        }
+    } catch (e: SecurityException) {
+        android.util.Log.e("BluetoothManager", "Error reading devices: ${e.message}")
+        emptyList()
     }
 
     // NEW: Check if scanning

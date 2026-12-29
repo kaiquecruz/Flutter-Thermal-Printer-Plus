@@ -4,11 +4,29 @@ import '../models/printer_info.dart';
 class ThermalPrinterPlatform {
   static const MethodChannel _channel = MethodChannel('flutter_thermal_printer_plus');
 
+  static void Function(List<PrinterInfo>)? _onBluetoothDevicesFound;
+
+  static Future<void> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onBluetoothDevicesFound') {
+      _onBluetoothDevicesFound?.call(_parseDevices(call.arguments as List<dynamic>));
+    }
+  }
+
+  static List<PrinterInfo> _parseDevices(List<dynamic> devices) {
+    return devices.map((device) => PrinterInfo.fromMap(Map<String, dynamic>.from(device))).toList();
+  }
+
   // Bluetooth methods
-  static Future<List<PrinterInfo>> scanBluetoothDevices() async {
+  /// [onDevicesFound] receives the list found so far each time it changes,
+  /// starting with the paired devices; the future completes when the scan ends.
+  static Future<List<PrinterInfo>> scanBluetoothDevices({
+    void Function(List<PrinterInfo>)? onDevicesFound,
+  }) async {
+    _onBluetoothDevicesFound = onDevicesFound;
+    _channel.setMethodCallHandler(_handleNativeCall);
     try {
       final List<dynamic> devices = await _channel.invokeMethod('scanBluetooth');
-      return devices.map((device) => PrinterInfo.fromMap(Map<String, dynamic>.from(device))).toList();
+      return _parseDevices(devices);
     } on PlatformException catch (e) {
       throw Exception('Failed to scan Bluetooth devices: ${e.message}');
     }

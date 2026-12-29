@@ -18,7 +18,9 @@ class FlutterThermalPrinterPlusPlugin: FlutterPlugin, MethodCallHandler {
         channel.setMethodCallHandler(this)
 
         val context = flutterPluginBinding.applicationContext
-        bluetoothManager = BluetoothManager(context)
+        bluetoothManager = BluetoothManager(context) { devices ->
+            channel.invokeMethod("onBluetoothDevicesFound", devices)
+        }
         usbManager = UsbManager(context)
         wifiManager = WifiManager(context)
     }
