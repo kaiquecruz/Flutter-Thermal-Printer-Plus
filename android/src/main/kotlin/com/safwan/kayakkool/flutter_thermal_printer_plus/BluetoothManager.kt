@@ -6,17 +6,28 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.ActivityCompat
 import io.flutter.plugin.common.MethodChannel.Result
 import java.io.IOException
 import java.io.OutputStream
 import java.util.*
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 class BluetoothManager(private val context: Context) {
     private var bluetoothAdapter: BluetoothAdapter? = BluetoothAdapter.getDefaultAdapter()
-    private var socket: BluetoothSocket? = null
-    private var outputStream: OutputStream? = null
-    private var isConnected = false
+    @Volatile private var socket: BluetoothSocket? = null
+    @Volatile private var outputStream: OutputStream? = null
+    @Volatile private var isConnected = false
+
+    // Socket I/O blocks, so it must never run on the main thread (ANR).
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val watchdog = Executors.newSingleThreadScheduledExecutor()
     private var isCurrentlyScanning = false // NEW: Track scanning state
 
     fun scanDevices(result: Result) {
@@ -30,9 +41,7 @@ class BluetoothManager(private val context: Context) {
             return
         }
 
-        if (ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasConnectPermission()) {
             result.error("PERMISSION_DENIED", "Bluetooth permission denied", null)
             return
         }
@@ -101,50 +110,100 @@ class BluetoothManager(private val context: Context) {
             stopScanInternal()
         }
 
-        if (ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasConnectPermission()) {
             result.error("PERMISSION_DENIED", "Bluetooth permission denied", null)
             return
         }
 
-        try {
-            val device: BluetoothDevice? = bluetoothAdapter?.getRemoteDevice(address)
-            val uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-            socket = device?.createRfcommSocketToServiceRecord(uuid)
-            socket?.connect()
-            outputStream = socket?.outputStream
-            isConnected = true
-            result.success(true)
-        } catch (e: IOException) {
-            result.error("CONNECTION_FAILED", "Failed to connect: ${e.message}", null)
+        runIo(result) {
+            // Printers usually accept a single connection: release the old one first
+            closeSocket()
+
+            try {
+                val device = bluetoothAdapter?.getRemoteDevice(address)
+                    ?: throw IOException("Bluetooth not available")
+                val newSocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+                socket = newSocket
+
+                // Closing the socket from another thread aborts a stuck connect()
+                val timeout = watchdog.schedule({
+                    try {
+                        newSocket.close()
+                    } catch (e: IOException) {
+                        // Ignore, connect() reports the failure
+                    }
+                }, CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+
+                try {
+                    newSocket.connect()
+                } finally {
+                    if (!timeout.cancel(false)) throw IOException("Connection timed out")
+                }
+
+                outputStream = newSocket.outputStream
+                isConnected = true
+                reply { result.success(true) }
+            } catch (e: Exception) {
+                closeSocket()
+                reply { result.error("CONNECTION_FAILED", "Failed to connect: ${e.message}", null) }
+            }
         }
     }
 
     fun disconnect(result: Result) {
-        try {
-            socket?.close()
-            isConnected = false
-            result.success(true)
-        } catch (e: IOException) {
-            result.error("DISCONNECT_FAILED", "Failed to disconnect: ${e.message}", null)
+        runIo(result) {
+            closeSocket()
+            reply { result.success(true) }
         }
     }
 
     fun print(bytes: List<Int>, result: Result) {
-        if (!isConnected || outputStream == null) {
-            result.error("NOT_CONNECTED", "Printer not connected", null)
-            return
-        }
+        runIo(result) {
+            val stream = outputStream
+            if (!isConnected || stream == null) {
+                reply { result.error("NOT_CONNECTED", "Printer not connected", null) }
+                return@runIo
+            }
 
-        try {
-            val byteArray = bytes.map { it.toByte() }.toByteArray()
-            outputStream?.write(byteArray)
-            outputStream?.flush()
-            result.success(true)
-        } catch (e: IOException) {
-            result.error("PRINT_FAILED", "Failed to print: ${e.message}", null)
+            try {
+                stream.write(bytes.map { it.toByte() }.toByteArray())
+                stream.flush()
+                reply { result.success(true) }
+            } catch (e: IOException) {
+                reply { result.error("PRINT_FAILED", "Failed to print: ${e.message}", null) }
+            }
         }
+    }
+
+    // BLUETOOTH_CONNECT only exists on Android 12+; older versions always report it as denied
+    private fun hasConnectPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun runIo(result: Result, block: () -> Unit) {
+        try {
+            ioExecutor.execute(block)
+        } catch (e: RejectedExecutionException) {
+            result.error("PLUGIN_DETACHED", "Plugin is no longer attached", null)
+        }
+    }
+
+    // Flutter results must be delivered on the main thread
+    private fun reply(block: () -> Unit) {
+        mainHandler.post(block)
+    }
+
+    private fun closeSocket() {
+        isConnected = false
+        outputStream = null
+        try {
+            socket?.close()
+        } catch (e: IOException) {
+            // Ignore close errors
+        }
+        socket = null
     }
 
     fun isConnected(): Boolean {
@@ -155,11 +214,16 @@ class BluetoothManager(private val context: Context) {
         // Stop scanning first
         stopScanInternal()
 
-        try {
-            socket?.close()
-        } catch (e: IOException) {
-            // Ignore cleanup errors
+        // Pending connects are bounded by the watchdog, so this always gets to run
+        ioExecutor.execute {
+            closeSocket()
+            watchdog.shutdown()
         }
-        isConnected = false
+        ioExecutor.shutdown()
+    }
+
+    private companion object {
+        const val CONNECT_TIMEOUT_SECONDS = 15L
+        val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     }
 }
