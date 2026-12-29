@@ -4,7 +4,10 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -28,7 +31,13 @@ class BluetoothManager(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val watchdog = Executors.newSingleThreadScheduledExecutor()
-    private var isCurrentlyScanning = false // NEW: Track scanning state
+
+    // Scan state, only touched on the main thread
+    private var isCurrentlyScanning = false
+    private var scanResult: Result? = null
+    private var scanReceiver: BroadcastReceiver? = null
+    private val foundDevices = LinkedHashMap<String, BluetoothDevice>()
+    private val scanTimeout = Runnable { stopScanInternal() }
 
     fun scanDevices(result: Result) {
         if (bluetoothAdapter == null) {
@@ -46,33 +55,57 @@ class BluetoothManager(private val context: Context) {
             return
         }
 
-        // Stop any existing scan first
-        if (isCurrentlyScanning) {
-            stopScanInternal()
+        // Stop any existing scan first (it replies with what it has found so far)
+        stopScanInternal()
+
+        // Already paired devices come first, then the ones discovered nearby
+        foundDevices.clear()
+        bluetoothAdapter?.bondedDevices?.forEach { foundDevices[it.address] = it }
+
+        scanResult = result
+        isCurrentlyScanning = true
+
+        try {
+            registerScanReceiver()
+            if (hasScanPermission() && bluetoothAdapter!!.startDiscovery()) {
+                mainHandler.postDelayed(scanTimeout, SCAN_TIMEOUT_MILLIS)
+                return
+            }
+            android.util.Log.w("BluetoothManager", "Discovery not started, returning paired devices only")
+        } catch (e: Exception) {
+            android.util.Log.e("BluetoothManager", "Error starting scan: ${e.message}")
         }
+        stopScanInternal()
+    }
 
-        isCurrentlyScanning = true // NEW: Set scanning flag
-
-        val pairedDevices: Set<BluetoothDevice>? = bluetoothAdapter?.bondedDevices
-        val devices = mutableListOf<Map<String, Any>>()
-
-        pairedDevices?.forEach { device ->
-            val deviceMap = mapOf(
-                "name" to (device.name ?: "Unknown"),
-                "address" to device.address,
-                "type" to 0, // Bluetooth type
-                "isConnected" to false
-            )
-            devices.add(deviceMap)
+    private fun registerScanReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> {
+                        @Suppress("DEPRECATION")
+                        val device: BluetoothDevice? = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                        // Printing uses classic Bluetooth (SPP), so LE-only devices can't be used
+                        if (device != null && device.type != BluetoothDevice.DEVICE_TYPE_LE) {
+                            foundDevices[device.address] = device
+                        }
+                    }
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> stopScanInternal()
+                }
+            }
         }
-
-        // AUTO STOP: Stop scanning after 10 seconds to prevent battery drain
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            stopScanInternal()
-        }, 10000) // 10 seconds
-
-        isCurrentlyScanning = false // Reset flag after returning results
-        result.success(devices)
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+        }
+        // These are protected broadcasts: only the system can send them
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        scanReceiver = receiver
     }
 
     // NEW: Stop scanning method
@@ -85,18 +118,36 @@ class BluetoothManager(private val context: Context) {
         }
     }
 
-    // NEW: Internal stop scan method
+    // Ends the scan, if any, and delivers the devices found so far
     fun stopScanInternal() {
-        if (isCurrentlyScanning) {
-            try {
-                // Stop any ongoing Bluetooth discovery
-                bluetoothAdapter?.cancelDiscovery()
-                isCurrentlyScanning = false
-            } catch (e: Exception) {
-                // Log error but don't crash
-                android.util.Log.e("BluetoothManager", "Error stopping scan: ${e.message}")
-            }
+        if (!isCurrentlyScanning) return
+        isCurrentlyScanning = false
+        mainHandler.removeCallbacks(scanTimeout)
+
+        try {
+            scanReceiver?.let { context.unregisterReceiver(it) }
+        } catch (e: IllegalArgumentException) {
+            // Receiver was not registered
         }
+        scanReceiver = null
+
+        val devices = try {
+            if (hasScanPermission()) bluetoothAdapter?.cancelDiscovery()
+            foundDevices.values.map { device ->
+                mapOf(
+                    "name" to (device.name ?: "Unknown"),
+                    "address" to device.address,
+                    "type" to 0, // Bluetooth type
+                    "isConnected" to false
+                )
+            }
+        } catch (e: SecurityException) {
+            android.util.Log.e("BluetoothManager", "Error stopping scan: ${e.message}")
+            emptyList()
+        }
+
+        scanResult?.success(devices)
+        scanResult = null
     }
 
     // NEW: Check if scanning
@@ -125,6 +176,10 @@ class BluetoothManager(private val context: Context) {
                 val newSocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
                 socket = newSocket
 
+                // Connecting to an unpaired device shows the PIN dialog, so allow time to type it
+                val timeoutSeconds = if (device.bondState == BluetoothDevice.BOND_BONDED)
+                    CONNECT_TIMEOUT_SECONDS else PAIRING_TIMEOUT_SECONDS
+
                 // Closing the socket from another thread aborts a stuck connect()
                 val timeout = watchdog.schedule({
                     try {
@@ -132,7 +187,7 @@ class BluetoothManager(private val context: Context) {
                     } catch (e: IOException) {
                         // Ignore, connect() reports the failure
                     }
-                }, CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                }, timeoutSeconds, TimeUnit.SECONDS)
 
                 try {
                     newSocket.connect()
@@ -182,6 +237,12 @@ class BluetoothManager(private val context: Context) {
                 PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasScanPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
     private fun runIo(result: Result, block: () -> Unit) {
         try {
             ioExecutor.execute(block)
@@ -223,7 +284,9 @@ class BluetoothManager(private val context: Context) {
     }
 
     private companion object {
+        const val SCAN_TIMEOUT_MILLIS = 12000L
         const val CONNECT_TIMEOUT_SECONDS = 15L
+        const val PAIRING_TIMEOUT_SECONDS = 60L
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     }
 }
